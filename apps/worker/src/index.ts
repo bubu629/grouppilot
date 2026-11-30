@@ -286,7 +286,10 @@ app.post('/api/red-packets/:id/claim', async (c) => {
 async function runRaffleDraw(db: D1Database, botToken: string, raffleId: string) {
   const now = Date.now();
   const lock = await db.prepare(`UPDATE raffles SET status = 'DRAWING' WHERE id = ? AND status = 'OPEN'`).bind(raffleId).run();
+
   if (!lock.meta.changes) return { ok: false, error: 'NOT_OPEN' };
+
+
 
   const raffle = await db.prepare(`SELECT * FROM raffles WHERE id = ?`).bind(raffleId).first<any>();
   const prizes = (await db.prepare(`SELECT * FROM raffle_prizes WHERE raffle_id = ? ORDER BY rank_order ASC`).bind(raffleId).all<any>()).results || [];
@@ -298,7 +301,6 @@ async function runRaffleDraw(db: D1Database, botToken: string, raffleId: string)
     crypto.getRandomValues(b);
     const j = b[0] % (i + 1);
     [pool[i], pool[j]] = [pool[j], pool[i]];
-  }
 
   const stmts: D1PreparedStatement[] = [];
   const winLines: string[] = [];
@@ -1344,6 +1346,7 @@ app.post('/webhook', async (c) => {
   return c.json({ ok: true });
 });
 
+}
 export default {
   fetch: app.fetch,
   async scheduled(_event: ScheduledEvent, env: Bindings) {
@@ -1359,5 +1362,45 @@ export default {
     await env.DB.prepare(
       `UPDATE red_packets SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND expires_at <= ?`
     ).bind(now).run();
+
+    const dueBroadcasts = await env.DB.prepare(
+      `SELECT id, group_id, content, interval_hours, last_sent_at, last_message_id
+       FROM group_broadcasts
+       WHERE enabled = 1
+         AND (COALESCE(last_sent_at, 0) + COALESCE(interval_hours, 24) * 3600000) <= ?
+       LIMIT 20`
+    ).bind(now).all<{
+      id: string;
+      group_id: number | string;
+      content: string;
+      interval_hours: number;
+      last_sent_at: number | null;
+      last_message_id: number | null;
+    }>();
+
+    for (const b of dueBroadcasts.results || []) {
+      if (b.last_message_id) {
+        try {
+          await tgApi(env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
+            chat_id: b.group_id,
+            message_id: b.last_message_id,
+          });
+        } catch (err) {
+          console.error("delete old broadcast message failed:", b.id, err);
+        }
+      }
+
+      const sent = await tgApi(env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+        chat_id: b.group_id,
+        text: "📢 " + b.content,
+      });
+      const nextMsgId = sent?.result?.message_id ?? null;
+
+      await env.DB.prepare(
+        `UPDATE group_broadcasts
+         SET last_sent_at = ?, last_message_id = ?
+         WHERE id = ?`
+      ).bind(now, nextMsgId, b.id).run();
+    }
   },
 };
