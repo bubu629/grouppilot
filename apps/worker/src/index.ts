@@ -1359,5 +1359,45 @@ export default {
     await env.DB.prepare(
       `UPDATE red_packets SET status = 'EXPIRED' WHERE status = 'ACTIVE' AND expires_at <= ?`
     ).bind(now).run();
+
+    const dueBroadcasts = await env.DB.prepare(
+      `SELECT id, group_id, content, interval_hours, last_sent_at, last_message_id
+       FROM group_broadcasts
+       WHERE enabled = 1
+         AND (COALESCE(last_sent_at, 0) + COALESCE(interval_hours, 1) * 60000) <= ?
+       LIMIT 20`
+    ).bind(now).all<{
+      id: string;
+      group_id: number | string;
+      content: string;
+      interval_hours: number;
+      last_sent_at: number | null;
+      last_message_id: number | null;
+    }>();
+
+    for (const b of dueBroadcasts.results || []) {
+      if (b.last_message_id) {
+        try {
+          await tgApi(env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
+            chat_id: b.group_id,
+            message_id: b.last_message_id,
+          });
+        } catch (err) {
+          console.error("delete old broadcast failed:", b.id, err);
+        }
+      }
+
+      const sent = await tgApi(env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+        chat_id: b.group_id,
+        text: "📢 " + b.content,
+      });
+      const nextMsgId = sent?.result?.message_id ?? null;
+
+      await env.DB.prepare(
+        `UPDATE group_broadcasts
+         SET last_sent_at = ?, last_message_id = ?
+         WHERE id = ?`
+      ).bind(now, nextMsgId, b.id).run();
+    }
   },
 };
