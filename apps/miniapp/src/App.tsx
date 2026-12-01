@@ -738,7 +738,7 @@ export default function App() {
               <div style={{ padding: '8px 16px', display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <textarea style={{ ...inputStyle, minHeight: 60 }} value={bcText} onChange={(e) => setBcText(e.target.value)} placeholder={zh ? '播报内容' : 'Message'} />
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <div style={unitBoxStyle}><input style={unitInputStyle} type="number" value={bcHours} onChange={(e) => setBcHours(e.target.value)} /><span style={{ fontSize: 12, opacity: 0.6 }}>分钟</span></div>
+                  <div style={unitBoxStyle}><input style={unitInputStyle} type="number" value={bcHours} onChange={(e) => setBcHours(e.target.value)} /><span style={{ fontSize: 12, opacity: 0.6 }}>{zh ? '分钟' : 'min'}</span></div>
                   <Button size="s" onClick={async () => { const r = await apiFetch(`/api/groups/${selectedGroupId}/broadcasts`, { method: 'POST', body: JSON.stringify({ content: bcText, intervalHours: Number(bcHours) }) }); setMsg(r.ok ? '✅ 已发送并定时' : r.error); setBcText(''); refreshAdmin(selectedGroupId); }}>{zh ? '发送并定时' : 'Schedule'}</Button>
                 </div>
               </div>
