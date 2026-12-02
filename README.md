@@ -7,7 +7,7 @@ GroupPilot 是一套面向 Telegram 社群运营者与独立开发者的群组�
 * **Bot 入口**：[https://t.me/grouppilot6299bot](https://t.me/grouppilot6299bot)
 * **Mini App 直连**：[https://t.me/grouppilot6299bot/app](https://t.me/grouppilot6299bot/app)
 * **Mini App 域名入口（`t.me.app` 格式）**：`https://t.me.app/grouppilot6299bot/app`
-* **Web App 部署地址**：[https://gig-bounty-studio.pages.dev/](https://gig-bounty-studio.pages.dev/)
+*
 
 ---
 
