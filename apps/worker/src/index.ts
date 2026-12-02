@@ -422,10 +422,32 @@ app.post('/api/raffles/:id/draw', async (c) => {
 
 // ==================== 5. 前端查询接口（群列表、红包详情、抽奖详情） ====================
 app.get("/api/groups", async (c) => {
+  const user = c.get("tgUser");
+  if (!user?.id) {
+    return c.json({ ok: true, groups: [] });
+  }
+
   const rows = await c.env.DB.prepare(
     "SELECT group_id, title, plan FROM groups WHERE bot_active = 1 ORDER BY updated_at DESC LIMIT 50"
-  ).all();
-  return c.json({ ok: true, groups: rows.results || [] });
+  ).all<any>();
+
+  const allGroups = rows.results || [];
+  const checks = await Promise.all(
+    allGroups.map(async (g) => {
+      try {
+        const { isMember, isAdmin } = await checkGroupMembership(
+          c.env.TELEGRAM_BOT_TOKEN,
+          g.group_id,
+          user.id
+        );
+        return isMember || isAdmin ? g : null;
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  return c.json({ ok: true, groups: checks.filter(Boolean) });
 });
 
 app.get("/api/red-packets/:id", async (c) => {
