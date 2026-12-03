@@ -19,6 +19,27 @@ app.use('*', cors());
 // 健康检查接口（部署后可直接在浏览器打开测试）
 app.get('/', (c) => c.json({ ok: true, service: 'GroupPilot API', status: 'running' }));
 
+
+const normalizeSpamText = (v: any) =>
+  String(v ?? "")
+    .replace(/[\u200B-\u200D\uFEFF\uFE0E\uFE0F]/g, "")
+    .replace(/[\s\p{P}\p{S}]+/gu, "")
+    .toLowerCase();
+
+function getBannedList(grp: any): string[] {
+  if (!grp?.anti_spam_enabled) return [];
+  return String(grp.banned_keywords ?? "")
+    .split(/[,，、\n\r]+/)
+    .map((s: string) => normalizeSpamText(s))
+    .filter(Boolean);
+}
+
+function isSpamHit(rawText: string, bannedList: string[]): boolean {
+  if (!bannedList.length) return false;
+  const cleaned = normalizeSpamText(rawText);
+  return cleaned.length > 0 && bannedList.some((kw: string) => cleaned.includes(kw));
+}
+
 async function tgApi(botToken: string, method: string, payload: Record<string, any>) {
   const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
     method: 'POST',
@@ -1352,15 +1373,99 @@ app.post('/webhook', async (c) => {
     }
   }
 
-  if (update.message?.new_chat_members) {
+  
+    if (update.chat_member?.new_chat_member?.user && update.chat_member?.chat?.id) {
+      const chatId = update.chat_member.chat.id;
+      const u = update.chat_member.new_chat_member.user;
+      const status = update.chat_member.new_chat_member.status;
+      if (status !== "administrator" && status !== "creator" && !u.is_bot) {
+        const grp = await c.env.DB.prepare(
+          "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+        ).bind(chatId).first<any>();
+        const bannedList = getBannedList(grp);
+        const identity = `${u.first_name || ""}${u.last_name || ""}${u.username || ""}`;
+        if (isSpamHit(identity, bannedList)) {
+          await tgApi(c.env.TELEGRAM_BOT_TOKEN, "banChatMember", {
+            chat_id: chatId,
+            user_id: u.id,
+            revoke_messages: true,
+          }).catch(() => {});
+          return c.json({ ok: true });
+        }
+      }
+    }
+
+
+    const activeMsg = update.message || update.edited_message;
+    if (activeMsg && activeMsg.chat?.id && activeMsg.from?.id && !activeMsg.from.is_bot && !activeMsg.new_chat_members) {
+      const chatId = activeMsg.chat.id;
+      const sender = activeMsg.from;
+      const { isAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id).catch(() => ({ isAdmin: false }));
+      if (!isAdmin) {
+        const grp = await c.env.DB.prepare(
+          "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+        ).bind(chatId).first<any>();
+        const bannedList = getBannedList(grp);
+        const combined = `${activeMsg.text || ""}${activeMsg.caption || ""}${sender.first_name || ""}${sender.last_name || ""}${sender.username || ""}`;
+        if (isSpamHit(combined, bannedList)) {
+          await tgApi(c.env.TELEGRAM_BOT_TOKEN, "banChatMember", {
+            chat_id: chatId,
+            user_id: sender.id,
+            revoke_messages: true,
+          }).catch(() => {});
+          if (activeMsg.message_id) {
+            await tgApi(c.env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
+              chat_id: chatId,
+              message_id: activeMsg.message_id,
+            }).catch(() => {});
+          }
+          return c.json({ ok: true });
+        }
+      }
+    }
+
+if (update.message?.new_chat_members) {
     const chatId = update.message.chat.id;
-    const grp = await c.env.DB.prepare(`SELECT welcome_enabled, welcome_text FROM groups WHERE group_id = ?`).bind(chatId).first<any>();
-    if (grp?.welcome_enabled && grp.welcome_text) {
-      const names = update.message.new_chat_members.map((m: any) => m.first_name).join(', ');
-      await tgApi(c.env.TELEGRAM_BOT_TOKEN, 'sendMessage', {
+    const grp = await c.env.DB.prepare(`SELECT welcome_enabled, welcome_text, anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?`).bind(chatId).first<any>();
+
+    const normalize = (v: any) => String(v || "").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase();
+    const bannedList = grp?.anti_spam_enabled
+      ? String(grp.banned_keywords || "").split(/[,，、\n\r]+/).map((s: string) => normalize(s)).filter(Boolean)
+      : [];
+
+    const validMembers: any[] = [];
+    let bannedAny = false;
+
+    for (const m of update.message.new_chat_members) {
+      const fullName = normalize(`${m.first_name || ""}${m.last_name || ""}${m.username || ""}`);
+      const isHit = bannedList.length > 0 && bannedList.some((kw: string) => fullName.includes(kw));
+      if (isHit && m.id) {
+        bannedAny = true;
+        await tgApi(c.env.TELEGRAM_BOT_TOKEN, "banChatMember", {
+          chat_id: chatId,
+          user_id: m.id,
+          revoke_messages: true,
+        }).catch(() => {});
+      } else {
+        validMembers.push(m);
+      }
+    }
+
+    if (bannedAny && update.message?.message_id) {
+      await tgApi(c.env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
         chat_id: chatId,
-        text: grp.welcome_text.replace('{name}', names),
-      });
+        message_id: update.message.message_id,
+      }).catch(() => {});
+    }
+
+    if (grp?.welcome_enabled && grp.welcome_text && validMembers.length > 0) {
+      const names = validMembers.map((m: any) => m.first_name).filter(Boolean).join(', ');
+      if (names) {
+        await tgApi(c.env.TELEGRAM_BOT_TOKEN, 'sendMessage', {
+          chat_id: chatId,
+          text: grp.welcome_text.replace('{name}', names),
+        });
+      }
     }
   }
   return c.json({ ok: true });
