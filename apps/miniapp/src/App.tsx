@@ -429,19 +429,19 @@ export default function App() {
       {/* 顶部紧凑全局栏 */}
       <div style={{ position: 'sticky', top: 0, zIndex: 20, backdropFilter: 'blur(12px)', background: 'rgba(9, 14, 28, 0.82)', padding: '10px 12px', borderBottom: '1px solid rgba(128,128,128,0.15)', display: 'flex', alignItems: 'center', gap: 8 }}>
         <select
-          style={{ flex: 1, padding: '6px 10px', borderRadius: 10, border: '1px solid rgba(128,128,128,0.3)', background: 'transparent', color: 'inherit', fontSize: 13, fontWeight: 600 }}
+          style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', padding: '6px 8px', borderRadius: 10, border: '1px solid rgba(128,128,128,0.3)', background: 'transparent', color: 'inherit', fontSize: 13, fontWeight: 600 }}
           value={selectedGroupId}
           onChange={(e) => setSelectedGroupId(e.target.value)}
         >
           {groups.length ? groups.map((g) => <option key={g.group_id} value={g.group_id}>{g.plan === 'PRO' ? '👑 ' : ''}{g.title}</option>) : <option value="">{zh ? '请先拉 Bot 进群设管理员' : 'Add Bot as Admin'}</option>}
         </select>
-        <span style={{ fontSize: 11, padding: '4px 8px', borderRadius: 8, background: isPro ? 'rgba(255,193,7,0.2)' : 'rgba(128,128,128,0.15)', fontWeight: 700 }}>
+        <span style={{ fontSize: 11, padding: '4px 6px', borderRadius: 8, background: isPro ? 'rgba(255,193,7,0.2)' : 'rgba(128,128,128,0.15)', fontWeight: 700, whiteSpace: 'nowrap', flexShrink: 0 }}>
           {isPro ? 'PRO' : 'FREE'}
         </span>
         <button onClick={handleShareApp} style={{ padding: '4px 8px', borderRadius: 8, border: 'none', background: 'rgba(36,129,204,0.15)', color: '#2481cc', fontSize: 12, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
           📤 {zh ? '分享' : 'Share'}
         </button>
-        <button onClick={toggleLang} style={{ padding: '4px 8px', borderRadius: 8, border: '1px solid rgba(128,128,128,0.3)', background: 'transparent', color: 'inherit', fontSize: 12, cursor: 'pointer' }}>
+        <button onClick={toggleLang} style={{ padding: '4px 8px', borderRadius: 8, border: '1px solid rgba(128,128,128,0.3)', background: 'transparent', color: 'inherit', fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
           {zh ? 'EN' : '中'}
         </button>
       </div>
