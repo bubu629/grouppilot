@@ -655,6 +655,9 @@ app.post("/api/polls/:id/vote", async (c) => {
 
 app.get("/api/groups/:id/admin", async (c) => {
   const groupId = Number(c.req.param("id"));
+  const authUser = c.get("tgUser");
+  const { isAdmin: isGrpAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, groupId, authUser.id);
+  if (!isGrpAdmin) return c.json({ ok: false, error: "ADMIN_REQUIRED" }, 403);
   const group = await c.env.DB.prepare("SELECT group_id, title, plan, plan_expires_at, welcome_enabled, welcome_text, anti_spam_enabled, ban_links, banned_keywords, force_channel_id, custom_footer, paid_join_stars, paid_join_days, custom_bot_username FROM groups WHERE group_id = ?").bind(groupId).first();
   if (!group) return c.json({ ok: false, error: "NOT_FOUND" }, 404);
   const leaderboard = await c.env.DB.prepare(`
@@ -801,36 +804,60 @@ app.post("/api/groups/:id/store/redeem", async (c) => {
   if (!item) return c.json({ ok: false, error: "ITEM_NOT_FOUND" }, 404);
   if (item.stock === 0) return c.json({ ok: false, error: "OUT_OF_STOCK" }, 400);
 
-  const acct = await c.env.DB.prepare("SELECT balance FROM points_accounts WHERE group_id = ? AND telegram_id = ?")
-    .bind(groupId, user.id).first<any>();
-  if (!acct || acct.balance < item.cost_points) return c.json({ ok: false, error: "INSUFFICIENT_POINTS" }, 400);
-
-  const stockCode = await c.env.DB.prepare("SELECT id, code_text FROM store_codes WHERE item_id = ? AND used_by = 0 LIMIT 1").bind(item.id).first<any>();
-  const redeemCode = stockCode ? stockCode.code_text : ("GP-" + crypto.randomUUID().slice(0, 8).toUpperCase());
   const now = Date.now();
-  const stmts: D1PreparedStatement[] = [
+  // 原子扣减积分（余额不足直接失败，防并发刷负分）
+  const deductRes = await c.env.DB.prepare(
+    "UPDATE points_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND telegram_id = ? AND balance >= ?"
+  ).bind(item.cost_points, now, groupId, user.id, item.cost_points).run();
+  if (!deductRes.meta.changes) {
+    return c.json({ ok: false, error: "INSUFFICIENT_POINTS" }, 400);
+  }
+
+  // 原子扣减库存（若有限库存）
+  if (item.stock > 0) {
+    const stockRes = await c.env.DB.prepare(
+      "UPDATE store_items SET stock = stock - 1 WHERE id = ? AND stock > 0"
+    ).bind(item.id).run();
+    if (!stockRes.meta.changes) {
+      await c.env.DB.prepare(
+        "UPDATE points_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND telegram_id = ?"
+      ).bind(item.cost_points, now, groupId, user.id).run();
+      return c.json({ ok: false, error: "OUT_OF_STOCK" }, 400);
+    }
+  }
+
+  // 原子锁定卡密（防并发领到同一张卡密，最多重试 3 次）
+  let claimedCodeText = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stockCode = await c.env.DB.prepare(
+      "SELECT id, code_text FROM store_codes WHERE item_id = ? AND used_by = 0 LIMIT 1"
+    ).bind(item.id).first<any>();
+    if (!stockCode) break;
+    const lockCode = await c.env.DB.prepare(
+      "UPDATE store_codes SET used_by = ?, used_at = ? WHERE id = ? AND used_by = 0"
+    ).bind(user.id, now, stockCode.id).run();
+    if (lockCode.meta.changes) {
+      claimedCodeText = stockCode.code_text;
+      break;
+    }
+  }
+
+  const redeemCode = claimedCodeText || ("GP-" + crypto.randomUUID().slice(0, 8).toUpperCase());
+  await c.env.DB.batch([
     c.env.DB.prepare("INSERT INTO points_ledger (id, group_id, telegram_id, delta, biz_type, biz_id, created_at) VALUES (?, ?, ?, ?, 'REDEEM', ?, ?)")
       .bind(crypto.randomUUID(), groupId, user.id, -item.cost_points, item.id, now),
-    c.env.DB.prepare("UPDATE points_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND telegram_id = ?")
-      .bind(item.cost_points, now, groupId, user.id),
     c.env.DB.prepare("INSERT INTO store_redemptions (id, group_id, item_id, item_name, telegram_id, cost_points, redeem_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
       .bind(crypto.randomUUID(), groupId, item.id, item.name, user.id, item.cost_points, redeemCode, now),
-  ];
-  if (item.stock > 0) {
-    stmts.push(c.env.DB.prepare("UPDATE store_items SET stock = stock - 1 WHERE id = ?").bind(item.id));
-  }
-  if (stockCode) {
-    stmts.push(c.env.DB.prepare("UPDATE store_codes SET used_by = ?, used_at = ? WHERE id = ?").bind(user.id, now, stockCode.id));
-  }
-  await c.env.DB.batch(stmts);
-  if (stockCode) {
+  ]);
+
+  if (claimedCodeText) {
     await tgApi(c.env.TELEGRAM_BOT_TOKEN, "sendMessage", {
       chat_id: user.id,
       text: "🎁 *积分商城自动发货成功*\n\n商品：" + item.name + "\n你的专属卡密：`" + redeemCode + "`",
       parse_mode: "Markdown",
     }).catch(() => {});
   }
-  return c.json({ ok: true, redeemCode, autoDelivered: Boolean(stockCode) });
+  return c.json({ ok: true, redeemCode, autoDelivered: Boolean(claimedCodeText) });
 });
 
 app.post("/api/groups/:id/antispam", async (c) => {
@@ -1014,6 +1041,9 @@ app.post("/api/groups/:id/store/items/:itemId/codes", async (c) => {
 // Pro 6: 数据一键导出 CSV
 app.get("/api/groups/:id/export/leaderboard", async (c) => {
   const groupId = Number(c.req.param("id"));
+  const authUser = c.get("tgUser");
+  const { isAdmin: isGrpAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, groupId, authUser.id);
+  if (!isGrpAdmin) return c.json({ ok: false, error: "ADMIN_REQUIRED" }, 403);
   const grp = await c.env.DB.prepare("SELECT plan FROM groups WHERE group_id = ?").bind(groupId).first<any>();
   if (grp?.plan !== "PRO") return c.json({ ok: false, error: "PRO_REQUIRED" }, 403);
 
@@ -1126,6 +1156,7 @@ app.post("/api/groups/:id/custom-bot", async (c) => {
   const webhookUrl = new URL(c.req.url).origin + "/webhook/custom/" + groupId;
   const wh = await tgApi(botToken, "setWebhook", {
     url: webhookUrl,
+    secret_token: c.env.TELEGRAM_WEBHOOK_SECRET,
     allowed_updates: ["message", "pre_checkout_query"],
   });
   if (!wh.ok) {
@@ -1141,6 +1172,9 @@ app.post("/api/groups/:id/custom-bot", async (c) => {
 
 // Pro 自有 Bot 专属 Webhook（处理 Stars 支付确认与自动发一次性进群链接）
 app.post("/webhook/custom/:groupId", async (c) => {
+  if (c.req.header("X-Telegram-Bot-Api-Secret-Token") !== c.env.TELEGRAM_WEBHOOK_SECRET) {
+    return c.text("Forbidden", 403);
+  }
   const groupId = Number(c.req.param("groupId"));
   const grp = await c.env.DB.prepare("SELECT custom_bot_token FROM groups WHERE group_id = ?").bind(groupId).first<any>();
   if (!grp?.custom_bot_token) return c.json({ ok: false }, 404);
@@ -1181,6 +1215,9 @@ app.post("/webhook/custom/:groupId", async (c) => {
 // ==================== 12. Pro 群组数据统计看板（全维度 12 项） ====================
 app.get("/api/groups/:id/stats", async (c) => {
   const groupId = Number(c.req.param("id"));
+  const authUser = c.get("tgUser");
+  const { isAdmin: isGrpAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, groupId, authUser.id);
+  if (!isGrpAdmin) return c.json({ ok: false, error: "ADMIN_REQUIRED" }, 403);
   const today = new Date().toISOString().slice(0, 10);
 
   const [
@@ -1245,6 +1282,9 @@ app.get("/api/groups/:id/stats", async (c) => {
 app.get("/api/groups/:id/export/winners", async (c) => {
   const user = c.get("tgUser");
   const groupId = Number(c.req.param("id"));
+  const authUser = c.get("tgUser");
+  const { isAdmin: isGrpAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, groupId, authUser.id);
+  if (!isGrpAdmin) return c.json({ ok: false, error: "ADMIN_REQUIRED" }, 403);
   const grp = await c.env.DB.prepare("SELECT plan FROM groups WHERE group_id = ?").bind(groupId).first<any>();
   if (grp?.plan !== "PRO") return c.json({ ok: false, error: "PRO_REQUIRED" }, 403);
 
@@ -1277,6 +1317,9 @@ app.get("/api/groups/:id/export/winners", async (c) => {
 app.get("/api/groups/:id/export/events", async (c) => {
   const user = c.get("tgUser");
   const groupId = Number(c.req.param("id"));
+  const authUser = c.get("tgUser");
+  const { isAdmin: isGrpAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, groupId, authUser.id);
+  if (!isGrpAdmin) return c.json({ ok: false, error: "ADMIN_REQUIRED" }, 403);
   const grp = await c.env.DB.prepare("SELECT plan FROM groups WHERE group_id = ?").bind(groupId).first<any>();
   if (grp?.plan !== "PRO") return c.json({ ok: false, error: "PRO_REQUIRED" }, 403);
 
