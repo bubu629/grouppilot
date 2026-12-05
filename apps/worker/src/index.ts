@@ -40,6 +40,71 @@ function isSpamHit(rawText: string, bannedList: string[]): boolean {
   return cleaned.length > 0 && bannedList.some((kw: string) => cleaned.includes(kw));
 }
 
+// 允许中文、英文、数字、空格及常见连接符 (. - _)；括号、Emoji、花体字一律拦截
+const ALLOWED_NAME_REGEX = /^[\u4e00-\u9fa5a-zA-Z0-9\s.\-_]+$/;
+
+// 匹配 Bio 中的网址、t.me、@用户名、常见域名
+const BIO_LINK_REGEX =
+  /(https?:\/\/|t\.me\/|telegram\.me\/|@[a-zA-Z0-9_]{4,}|\b[a-zA-Z0-9-]+\.(com|cn|net|org|xyz|top|vip|cc|me|tv|io|app)\b)/i;
+
+// 放行自家域名，防误伤
+const BIO_WHITELIST_DOMAINS = ["haovpn.xyz"];
+
+const bioCheckCache = new Map<number, number>();
+const BIO_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function hasIllegalNameSymbol(u: any): boolean {
+  const fullName = `${u?.first_name || ""} ${u?.last_name || ""}`.trim();
+  if (!fullName) return true;
+  return !ALLOWED_NAME_REGEX.test(fullName);
+}
+
+async function checkUserBio(
+  botToken: string,
+  userId: number,
+  bannedList: string[],
+  useCache = true
+): Promise<"bio_link" | "bio_word" | null> {
+  const now = Date.now();
+  if (useCache && now - (bioCheckCache.get(userId) || 0) < BIO_CACHE_TTL_MS) {
+    return null;
+  }
+  try {
+    const res: any = await tgApi(botToken, "getChat", { chat_id: userId });
+    const bio = String(res?.result?.bio || "").trim();
+    if (bio) {
+      const lowerBio = bio.toLowerCase();
+      const isWhitelisted = BIO_WHITELIST_DOMAINS.some((d) => lowerBio.includes(d));
+      if (!isWhitelisted && BIO_LINK_REGEX.test(bio)) return "bio_link";
+      if (isSpamHit(bio, bannedList)) return "bio_word";
+    }
+    bioCheckCache.set(userId, now);
+  } catch {}
+  return null;
+}
+
+// 分级处罚：违禁词/Bio链接永久拉黑；仅特殊符号踢出并解封（允许改名重进）
+async function punishUser(
+  botToken: string,
+  chatId: number,
+  userId: number,
+  reason: "hard" | "symbol"
+) {
+  await tgApi(botToken, "banChatMember", {
+    chat_id: chatId,
+    user_id: userId,
+    revoke_messages: reason === "hard",
+  }).catch(() => {});
+
+  if (reason === "symbol") {
+    await tgApi(botToken, "unbanChatMember", {
+      chat_id: chatId,
+      user_id: userId,
+      only_if_banned: true,
+    }).catch(() => {});
+  }
+}
+
 async function tgApi(botToken: string, method: string, payload: Record<string, any>) {
   const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
     method: 'POST',
@@ -1374,45 +1439,83 @@ app.post('/webhook', async (c) => {
   }
 
   
-    if (update.chat_member?.new_chat_member?.user && update.chat_member?.chat?.id) {
-      const chatId = update.chat_member.chat.id;
-      const u = update.chat_member.new_chat_member.user;
-      const status = update.chat_member.new_chat_member.status;
-      if (status !== "administrator" && status !== "creator" && !u.is_bot) {
-        const grp = await c.env.DB.prepare(
-          "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
-        ).bind(chatId).first<any>();
+    // 0. 入群审批拦截（若群开启了入群审批，直接拒绝）
+  if (update.chat_join_request?.from?.id && update.chat_join_request?.chat?.id) {
+    const chatId = update.chat_join_request.chat.id;
+    const u = update.chat_join_request.from;
+    if (!u.is_bot) {
+      const grp = await c.env.DB.prepare(
+        "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+      ).bind(chatId).first<any>();
+      if (grp?.anti_spam_enabled) {
         const bannedList = getBannedList(grp);
         const identity = `${u.first_name || ""}${u.last_name || ""}${u.username || ""}`;
-        if (isSpamHit(identity, bannedList)) {
-          await tgApi(c.env.TELEGRAM_BOT_TOKEN, "banChatMember", {
+        const hit =
+          isSpamHit(identity, bannedList) ||
+          hasIllegalNameSymbol(u) ||
+          Boolean(await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, u.id, bannedList, false));
+        if (hit) {
+          await tgApi(c.env.TELEGRAM_BOT_TOKEN, "declineChatJoinRequest", {
             chat_id: chatId,
             user_id: u.id,
-            revoke_messages: true,
           }).catch(() => {});
           return c.json({ ok: true });
         }
       }
     }
+  }
 
+  // 1. 入群状态变更拦截
+  if (update.chat_member?.new_chat_member?.user && update.chat_member?.chat?.id) {
+    const chatId = update.chat_member.chat.id;
+    const u = update.chat_member.new_chat_member.user;
+    const status = update.chat_member.new_chat_member.status;
+    if ((status === "member" || status === "restricted") && !u.is_bot) {
+      const grp = await c.env.DB.prepare(
+        "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+      ).bind(chatId).first<any>();
+      if (grp?.anti_spam_enabled) {
+        const bannedList = getBannedList(grp);
+        const identity = `${u.first_name || ""}${u.last_name || ""}${u.username || ""}`;
+        let punishReason: "hard" | "symbol" | null = null;
+        if (isSpamHit(identity, bannedList)) {
+          punishReason = "hard";
+        } else if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, u.id, bannedList, false)) {
+          punishReason = "hard";
+        } else if (hasIllegalNameSymbol(u)) {
+          punishReason = "symbol";
+        }
+        if (punishReason) {
+          await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, u.id, punishReason);
+          return c.json({ ok: true });
+        }
+      }
+    }
+  }
 
-    const activeMsg = update.message || update.edited_message;
-    if (activeMsg && activeMsg.chat?.id && activeMsg.from?.id && !activeMsg.from.is_bot && !activeMsg.new_chat_members) {
-      const chatId = activeMsg.chat.id;
-      const sender = activeMsg.from;
-      const { isAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id).catch(() => ({ isAdmin: false }));
-      if (!isAdmin) {
-        const grp = await c.env.DB.prepare(
-          "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
-        ).bind(chatId).first<any>();
+  // 2. 发言复查（专治进群后改名 / 改 Bio）
+  const activeMsg = update.message || update.edited_message;
+  if (activeMsg && activeMsg.chat?.id && activeMsg.from?.id && !activeMsg.from.is_bot && !activeMsg.new_chat_members) {
+    const chatId = activeMsg.chat.id;
+    const sender = activeMsg.from;
+    const { isAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id).catch(() => ({ isAdmin: false }));
+    if (!isAdmin) {
+      const grp = await c.env.DB.prepare(
+        "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+      ).bind(chatId).first<any>();
+      if (grp?.anti_spam_enabled) {
         const bannedList = getBannedList(grp);
         const combined = `${activeMsg.text || ""}${activeMsg.caption || ""}${sender.first_name || ""}${sender.last_name || ""}${sender.username || ""}`;
+        let punishReason: "hard" | "symbol" | null = null;
         if (isSpamHit(combined, bannedList)) {
-          await tgApi(c.env.TELEGRAM_BOT_TOKEN, "banChatMember", {
-            chat_id: chatId,
-            user_id: sender.id,
-            revoke_messages: true,
-          }).catch(() => {});
+          punishReason = "hard";
+        } else if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, sender.id, bannedList, true)) {
+          punishReason = "hard";
+        } else if (hasIllegalNameSymbol(sender)) {
+          punishReason = "symbol";
+        }
+        if (punishReason) {
+          await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id, punishReason);
           if (activeMsg.message_id) {
             await tgApi(c.env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
               chat_id: chatId,
@@ -1423,29 +1526,35 @@ app.post('/webhook', async (c) => {
         }
       }
     }
+  }
 
-if (update.message?.new_chat_members) {
+  // 3. 系统入群消息兜底 + 清理进群提示
+  if (update.message?.new_chat_members) {
     const chatId = update.message.chat.id;
     const grp = await c.env.DB.prepare(`SELECT welcome_enabled, welcome_text, anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?`).bind(chatId).first<any>();
-
-    const normalize = (v: any) => String(v || "").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase();
-    const bannedList = grp?.anti_spam_enabled
-      ? String(grp.banned_keywords || "").split(/[,，、\n\r]+/).map((s: string) => normalize(s)).filter(Boolean)
-      : [];
-
+    const bannedList = getBannedList(grp);
     const validMembers: any[] = [];
     let bannedAny = false;
 
     for (const m of update.message.new_chat_members) {
-      const fullName = normalize(`${m.first_name || ""}${m.last_name || ""}${m.username || ""}`);
-      const isHit = bannedList.length > 0 && bannedList.some((kw: string) => fullName.includes(kw));
-      if (isHit && m.id) {
+      if (m.is_bot) {
+        validMembers.push(m);
+        continue;
+      }
+      let punishReason: "hard" | "symbol" | null = null;
+      if (grp?.anti_spam_enabled) {
+        const identity = `${m.first_name || ""}${m.last_name || ""}${m.username || ""}`;
+        if (isSpamHit(identity, bannedList)) {
+          punishReason = "hard";
+        } else if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, m.id, bannedList, false)) {
+          punishReason = "hard";
+        } else if (hasIllegalNameSymbol(m)) {
+          punishReason = "symbol";
+        }
+      }
+      if (punishReason && m.id) {
         bannedAny = true;
-        await tgApi(c.env.TELEGRAM_BOT_TOKEN, "banChatMember", {
-          chat_id: chatId,
-          user_id: m.id,
-          revoke_messages: true,
-        }).catch(() => {});
+        await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, m.id, punishReason);
       } else {
         validMembers.push(m);
       }
