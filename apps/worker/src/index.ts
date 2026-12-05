@@ -105,6 +105,13 @@ async function punishUser(
   }
 }
 
+async function logSpam(db: D1Database, groupId: number, userId: number, reason: string) {
+  await db.prepare(
+    "INSERT INTO spam_logs (id, group_id, telegram_id, reason, created_at) VALUES (?, ?, ?, ?, ?)"
+  ).bind(crypto.randomUUID(), groupId, userId, reason, Date.now()).run().catch(() => {});
+}
+
+
 async function tgApi(botToken: string, method: string, payload: Record<string, any>) {
   const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
     method: 'POST',
@@ -1395,7 +1402,7 @@ app.post("/api/groups/:id/winners/:wid/claim", async (c) => {
   const groupId = Number(c.req.param("id"));
   const { isAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, groupId, user.id);
   if (!isAdmin) return c.json({ ok: false, error: "ADMIN_REQUIRED" }, 403);
-  await c.env.DB.prepare("UPDATE raffle_winners SET is_claimed = 1 WHERE id = ?").bind(c.req.param("wid")).run();
+  await c.env.DB.prepare("UPDATE raffle_entries SET is_claimed = 1 WHERE id = ? AND group_id = ?").bind(c.req.param("wid"), groupId).run();
   return c.json({ ok: true });
 });
 
@@ -1571,13 +1578,14 @@ app.post('/webhook', async (c) => {
         }
         if (punishReason) {
           await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, u.id, punishReason);
+          await logSpam(c.env.DB, chatId, u.id, punishReason);
           return c.json({ ok: true });
         }
       }
     }
   }
 
-  // 2. 发言复查（专治进群后改名 / 改 Bio）
+  // 2. 发言复查（正文防外链 + 违禁词 + 改名/改 Bio 复查）
   const activeMsg = update.message || update.edited_message;
   if (activeMsg && activeMsg.chat?.id && activeMsg.from?.id && !activeMsg.from.is_bot && !activeMsg.new_chat_members) {
     const chatId = activeMsg.chat.id;
@@ -1585,19 +1593,28 @@ app.post('/webhook', async (c) => {
     const { isAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id).catch(() => ({ isAdmin: false }));
     if (!isAdmin) {
       const grp = await c.env.DB.prepare(
-        "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+        "SELECT anti_spam_enabled, ban_links, banned_keywords FROM groups WHERE group_id = ?"
       ).bind(chatId).first<any>();
+
       if (grp?.anti_spam_enabled) {
         const bannedList = getBannedList(grp);
-        const combined = `${activeMsg.text || ""}${activeMsg.caption || ""}${sender.first_name || ""}${sender.last_name || ""}${sender.username || ""}`;
+        const msgBody = `${activeMsg.text || ""} ${activeMsg.caption || ""}`.trim();
+        const combined = `${msgBody}${sender.first_name || ""}${sender.last_name || ""}${sender.username || ""}`;
+
         let punishReason: "hard" | "symbol" | null = null;
+        let logReason = "";
+
         if (isSpamHit(combined, bannedList)) {
           punishReason = "hard";
+          logReason = "keyword";
         } else if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, sender.id, bannedList, true)) {
           punishReason = "hard";
+          logReason = "bio";
         } else if (hasIllegalNameSymbol(sender)) {
           punishReason = "symbol";
+          logReason = "symbol";
         }
+
         if (punishReason) {
           await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id, punishReason);
           if (activeMsg.message_id) {
@@ -1606,7 +1623,27 @@ app.post('/webhook', async (c) => {
               message_id: activeMsg.message_id,
             }).catch(() => {});
           }
+          await logSpam(c.env.DB, chatId, sender.id, logReason);
           return c.json({ ok: true });
+        }
+
+        // 正文外链、t.me 与 @广告 拦截（仅删帖并记日志，避免误封正常群友）
+        if (grp.ban_links && msgBody) {
+          const lowerBody = msgBody.toLowerCase();
+          const isWhitelisted = BIO_WHITELIST_DOMAINS.some((d) => lowerBody.includes(d));
+          const hasEntityLink = (activeMsg.entities || activeMsg.caption_entities || []).some((e: any) =>
+            ["url", "text_link", "mention"].includes(e.type)
+          );
+          if (!isWhitelisted && (BIO_LINK_REGEX.test(msgBody) || hasEntityLink)) {
+            if (activeMsg.message_id) {
+              await tgApi(c.env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
+                chat_id: chatId,
+                message_id: activeMsg.message_id,
+              }).catch(() => {});
+            }
+            await logSpam(c.env.DB, chatId, sender.id, "msg_link");
+            return c.json({ ok: true });
+          }
         }
       }
     }
@@ -1639,6 +1676,7 @@ app.post('/webhook', async (c) => {
       if (punishReason && m.id) {
         bannedAny = true;
         await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, m.id, punishReason);
+        await logSpam(c.env.DB, chatId, m.id, punishReason);
       } else {
         validMembers.push(m);
       }
