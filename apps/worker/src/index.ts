@@ -112,6 +112,19 @@ async function logSpam(db: D1Database, groupId: number, userId: number, reason: 
 }
 
 
+async function upsertGroupMember(db: D1Database, groupId: number, userId: number, role: string = "member") {
+  await db.prepare(`
+    INSERT INTO group_members (group_id, telegram_id, role, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(group_id, telegram_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at
+  `).bind(groupId, userId, role, Date.now()).run().catch(() => {});
+}
+
+async function removeGroupMember(db: D1Database, groupId: number, userId: number) {
+  await db.prepare("DELETE FROM group_members WHERE group_id = ? AND telegram_id = ?")
+    .bind(groupId, userId).run().catch(() => {});
+}
+
 async function tgApi(botToken: string, method: string, payload: Record<string, any>) {
   const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
     method: 'POST',
@@ -557,12 +570,31 @@ app.get("/api/groups", async (c) => {
     return c.json({ ok: true, groups: [] });
   }
 
+  // 1. 优先查本地 D1 关系表（< 20ms）
+  const cached = await c.env.DB.prepare(`
+    SELECT g.group_id, g.title, g.plan
+    FROM group_members gm
+    JOIN groups g ON gm.group_id = g.group_id
+    WHERE gm.telegram_id = ? AND g.bot_active = 1
+    ORDER BY g.updated_at DESC
+    LIMIT 50
+  `).bind(user.id).all<any>();
+
+  if (cached.results && cached.results.length > 0) {
+    return c.json({ ok: true, groups: cached.results });
+  }
+
+  // 2. 冷启动兜底：老用户首次打开时扫描一次并回填 D1，后续全部走缓存
   const rows = await c.env.DB.prepare(
-    "SELECT group_id, title, plan FROM groups WHERE bot_active = 1 ORDER BY updated_at DESC LIMIT 50"
+    "SELECT group_id, title, plan FROM groups WHERE bot_active = 1 ORDER BY updated_at DESC LIMIT 30"
   ).all<any>();
 
   const allGroups = rows.results || [];
-  const checks = await Promise.all(
+  const matched: any[] = [];
+  const backfillStmts: D1PreparedStatement[] = [];
+  const now = Date.now();
+
+  await Promise.all(
     allGroups.map(async (g) => {
       try {
         const { isMember, isAdmin } = await checkGroupMembership(
@@ -570,14 +602,25 @@ app.get("/api/groups", async (c) => {
           g.group_id,
           user.id
         );
-        return isMember || isAdmin ? g : null;
-      } catch {
-        return null;
-      }
+        if (isMember || isAdmin) {
+          matched.push(g);
+          backfillStmts.push(
+            c.env.DB.prepare(`
+              INSERT INTO group_members (group_id, telegram_id, role, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(group_id, telegram_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at
+            `).bind(g.group_id, user.id, isAdmin ? "admin" : "member", now)
+          );
+        }
+      } catch {}
     })
   );
 
-  return c.json({ ok: true, groups: checks.filter(Boolean) });
+  if (backfillStmts.length > 0) {
+    await c.env.DB.batch(backfillStmts).catch(() => {});
+  }
+
+  return c.json({ ok: true, groups: matched });
 });
 
 app.get("/api/red-packets/:id", async (c) => {
@@ -1561,6 +1604,14 @@ app.post('/webhook', async (c) => {
     const chatId = update.chat_member.chat.id;
     const u = update.chat_member.new_chat_member.user;
     const status = update.chat_member.new_chat_member.status;
+    if (!u.is_bot) {
+      if (["creator", "administrator", "member", "restricted"].includes(status)) {
+        const role = ["creator", "administrator"].includes(status) ? "admin" : "member";
+        await upsertGroupMember(c.env.DB, chatId, u.id, role);
+      } else if (["left", "kicked"].includes(status)) {
+        await removeGroupMember(c.env.DB, chatId, u.id);
+      }
+    }
     if ((status === "member" || status === "restricted") && !u.is_bot) {
       const grp = await c.env.DB.prepare(
         "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
@@ -1591,6 +1642,7 @@ app.post('/webhook', async (c) => {
     const chatId = activeMsg.chat.id;
     const sender = activeMsg.from;
     const { isAdmin } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, chatId, sender.id).catch(() => ({ isAdmin: false }));
+    await upsertGroupMember(c.env.DB, chatId, sender.id, isAdmin ? "admin" : "member");
     if (!isAdmin) {
       const grp = await c.env.DB.prepare(
         "SELECT anti_spam_enabled, ban_links, banned_keywords FROM groups WHERE group_id = ?"
@@ -1687,6 +1739,12 @@ app.post('/webhook', async (c) => {
         chat_id: chatId,
         message_id: update.message.message_id,
       }).catch(() => {});
+    }
+
+    for (const vm of validMembers) {
+      if (vm?.id && !vm.is_bot) {
+        await upsertGroupMember(c.env.DB, chatId, vm.id, "member");
+      }
     }
 
     if (grp?.welcome_enabled && grp.welcome_text && validMembers.length > 0) {
