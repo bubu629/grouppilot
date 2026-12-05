@@ -304,6 +304,11 @@ app.post('/api/red-packets/:id/claim', async (c) => {
   const { isMember } = await checkGroupMembership(c.env.TELEGRAM_BOT_TOKEN, packet.group_id, user.id);
   if (!isMember) return c.json({ ok: false, error: 'NOT_GROUP_MEMBER' }, 403);
 
+  const already = await c.env.DB.prepare(
+    `SELECT id FROM red_packet_claims WHERE red_packet_id = ? AND telegram_id = ?`
+  ).bind(packetId, user.id).first();
+  if (already) return c.json({ ok: false, error: 'ALREADY_CLAIMED' }, 400);
+
   const remCount = packet.total_count - packet.claimed_count;
   if (remCount <= 0 || packet.remaining_amount <= 0) return c.json({ ok: false, error: 'SOLD_OUT' }, 400);
 
@@ -320,52 +325,60 @@ app.post('/api/red-packets/:id/claim', async (c) => {
   }
 
   const isLast = remCount === 1;
+  // 先单独执行乐观锁扣减红包池，确认抢占成功后再发积分
+  const lockRes = await c.env.DB.prepare(`
+    UPDATE red_packets
+    SET remaining_amount = remaining_amount - ?, claimed_count = claimed_count + 1, status = ?
+    WHERE id = ? AND status = 'ACTIVE' AND remaining_amount = ? AND claimed_count = ?
+  `).bind(amount, isLast ? 'COMPLETED' : 'ACTIVE', packetId, packet.remaining_amount, packet.claimed_count).run();
+
+  if (!lockRes.meta.changes) {
+    return c.json({ ok: false, error: 'CONCURRENT_RETRY' }, 409);
+  }
+
   try {
-    const res = await c.env.DB.batch([
-      c.env.DB.prepare(`
-        UPDATE red_packets
-        SET remaining_amount = remaining_amount - ?, claimed_count = claimed_count + 1, status = ?
-        WHERE id = ? AND status = 'ACTIVE' AND remaining_amount = ? AND claimed_count = ?
-      `).bind(amount, isLast ? 'COMPLETED' : 'ACTIVE', packetId, packet.remaining_amount, packet.claimed_count),
-
-      c.env.DB.prepare(`
-        INSERT INTO red_packet_claims (id, red_packet_id, group_id, telegram_id, amount, claimed_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).bind(crypto.randomUUID(), packetId, packet.group_id, user.id, amount, now),
-
-      c.env.DB.prepare(`
-        INSERT INTO points_accounts (group_id, telegram_id, balance, total_earned, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(group_id, telegram_id) DO UPDATE SET
-          balance = balance + excluded.balance, total_earned = total_earned + excluded.total_earned, updated_at = excluded.updated_at
-      `).bind(packet.group_id, user.id, amount, amount, now),
-
-      c.env.DB.prepare(`
-        INSERT INTO points_ledger (id, group_id, telegram_id, delta, biz_type, biz_id, remark, created_at)
-        VALUES (?, ?, ?, ?, 'PACKET_CLAIM', ?, ?, ?)
-      `).bind(crypto.randomUUID(), packet.group_id, user.id, amount, packetId, `领取红包：${packet.title}`, now),
-    ]);
-
-    if (!res[0].meta.changes) return c.json({ ok: false, error: 'CONCURRENT_RETRY' }, 409);
-
-    if (isLast) {
-      const best = await c.env.DB.prepare(`
-        SELECT u.first_name, c.amount FROM red_packet_claims c
-        JOIN users u ON c.telegram_id = u.telegram_id
-        WHERE c.red_packet_id = ? ORDER BY c.amount DESC LIMIT 1
-      `).bind(packetId).first<{ first_name: string; amount: number }>();
-
-      await tgApi(c.env.TELEGRAM_BOT_TOKEN, 'sendMessage', {
-        chat_id: packet.group_id,
-        text: `🎉 *红包已抢完战报 · ${packet.title}*\n共 ${packet.total_count} 份（总计 ${packet.total_amount} 积分）已全部领完！\n👑 本轮手气最佳：*${best?.first_name}*（${best?.amount} 积分）`,
-        parse_mode: 'Markdown',
-      });
-    }
-    return c.json({ ok: true, amount, isCompleted: isLast });
+    await c.env.DB.prepare(`
+      INSERT INTO red_packet_claims (id, red_packet_id, group_id, telegram_id, amount, claimed_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).bind(crypto.randomUUID(), packetId, packet.group_id, user.id, amount, now).run();
   } catch (e: any) {
+    // 同一用户并发抢时触发唯一索引，回退红包池
+    await c.env.DB.prepare(`
+      UPDATE red_packets
+      SET remaining_amount = remaining_amount + ?, claimed_count = claimed_count - 1, status = 'ACTIVE'
+      WHERE id = ?
+    `).bind(amount, packetId).run().catch(() => {});
     if (String(e?.message).includes('UNIQUE')) return c.json({ ok: false, error: 'ALREADY_CLAIMED' }, 400);
     throw e;
   }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(`
+      INSERT INTO points_accounts (group_id, telegram_id, balance, total_earned, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(group_id, telegram_id) DO UPDATE SET
+        balance = balance + excluded.balance, total_earned = total_earned + excluded.total_earned, updated_at = excluded.updated_at
+    `).bind(packet.group_id, user.id, amount, amount, now),
+    c.env.DB.prepare(`
+      INSERT INTO points_ledger (id, group_id, telegram_id, delta, biz_type, biz_id, remark, created_at)
+      VALUES (?, ?, ?, ?, 'PACKET_CLAIM', ?, ?, ?)
+    `).bind(crypto.randomUUID(), packet.group_id, user.id, amount, packetId, `领取红包：${packet.title}`, now),
+  ]);
+
+  if (isLast) {
+    const best = await c.env.DB.prepare(`
+      SELECT u.first_name, c.amount FROM red_packet_claims c
+      JOIN users u ON c.telegram_id = u.telegram_id
+      WHERE c.red_packet_id = ? ORDER BY c.amount DESC LIMIT 1
+    `).bind(packetId).first<{ first_name: string; amount: number }>();
+
+    await tgApi(c.env.TELEGRAM_BOT_TOKEN, 'sendMessage', {
+      chat_id: packet.group_id,
+      text: `🎉 *红包已抢完战报 · ${packet.title}*\n共 ${packet.total_count} 份（总计 ${packet.total_amount} 积分）已全部领完！\n👑 本轮手气最佳：*${best?.first_name}*（${best?.amount} 积分）`,
+      parse_mode: 'Markdown',
+    });
+  }
+  return c.json({ ok: true, amount, isCompleted: isLast });
 });
 
 // ==================== 3. 幸运抽奖 ====================
@@ -475,14 +488,38 @@ app.post('/api/raffles/:id/enter', async (c) => {
   if (!isMember) return c.json({ ok: false, error: 'NOT_GROUP_MEMBER' }, 403);
 
   const now = Date.now();
+  const cost = Number(raffle.entry_cost_points || 0);
+
+  if (cost > 0) {
+    const deduct = await c.env.DB.prepare(
+      `UPDATE points_accounts SET balance = balance - ?, updated_at = ? WHERE group_id = ? AND telegram_id = ? AND balance >= ?`
+    ).bind(cost, now, raffle.group_id, user.id, cost).run();
+    if (!deduct.meta.changes) {
+      return c.json({ ok: false, error: 'INSUFFICIENT_POINTS' }, 400);
+    }
+  }
+
   try {
-    await c.env.DB.batch([
+    const stmts: D1PreparedStatement[] = [
       c.env.DB.prepare(`INSERT INTO raffle_entries (id, raffle_id, group_id, telegram_id, joined_at) VALUES (?, ?, ?, ?, ?)`).bind(
         crypto.randomUUID(), raffleId, raffle.group_id, user.id, now
       ),
       c.env.DB.prepare(`UPDATE raffles SET participant_count = participant_count + 1 WHERE id = ?`).bind(raffleId),
-    ]);
+    ];
+    if (cost > 0) {
+      stmts.push(
+        c.env.DB.prepare(`INSERT INTO points_ledger (id, group_id, telegram_id, delta, biz_type, biz_id, remark, created_at) VALUES (?, ?, ?, ?, 'RAFFLE_ENTER', ?, ?, ?)`).bind(
+          crypto.randomUUID(), raffle.group_id, user.id, -cost, raffleId, `参与抽奖：${raffle.title}`, now
+        )
+      );
+    }
+    await c.env.DB.batch(stmts);
   } catch (e: any) {
+    if (cost > 0) {
+      await c.env.DB.prepare(
+        `UPDATE points_accounts SET balance = balance + ?, updated_at = ? WHERE group_id = ? AND telegram_id = ?`
+      ).bind(cost, now, raffle.group_id, user.id).run().catch(() => {});
+    }
     if (String(e?.message).includes('UNIQUE')) return c.json({ ok: false, error: 'ALREADY_ENTERED' }, 400);
     throw e;
   }
@@ -728,9 +765,6 @@ app.post("/api/groups/:id/checkin", async (c) => {
   }
   const today = new Date().toISOString().slice(0, 10);
   const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-  const existing = await c.env.DB.prepare("SELECT id FROM checkins WHERE group_id = ? AND telegram_id = ? AND checkin_date = ?")
-    .bind(groupId, user.id, today).first();
-  if (existing) return c.json({ ok: false, error: "ALREADY_CHECKED_IN_TODAY" }, 400);
 
   const prev = await c.env.DB.prepare("SELECT streak FROM checkins WHERE group_id = ? AND telegram_id = ? AND checkin_date = ?")
     .bind(groupId, user.id, yesterday).first<any>();
@@ -738,11 +772,18 @@ app.post("/api/groups/:id/checkin", async (c) => {
   const points = streak >= 7 ? 30 : streak >= 3 ? 20 : 10;
   const now = Date.now();
 
+  // 先原子写入今日签到记录，防止并发连点重复加分
+  const ins = await c.env.DB.prepare(
+    "INSERT OR IGNORE INTO checkins (id, group_id, telegram_id, checkin_date, streak, points_awarded, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  ).bind(crypto.randomUUID(), groupId, user.id, today, streak, points, now).run();
+
+  if (!ins.meta.changes) {
+    return c.json({ ok: false, error: "ALREADY_CHECKED_IN_TODAY" }, 400);
+  }
+
   await c.env.DB.batch([
     c.env.DB.prepare("INSERT INTO points_ledger (id, group_id, telegram_id, delta, biz_type, biz_id, created_at) VALUES (?, ?, ?, ?, 'CHECKIN', ?, ?)")
       .bind(crypto.randomUUID(), groupId, user.id, points, today, now),
-    c.env.DB.prepare("INSERT INTO checkins (id, group_id, telegram_id, checkin_date, streak, points_awarded, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .bind(crypto.randomUUID(), groupId, user.id, today, streak, points, now),
     c.env.DB.prepare(`
       INSERT INTO points_accounts (group_id, telegram_id, balance, total_earned, updated_at)
       VALUES (?, ?, ?, ?, ?)
