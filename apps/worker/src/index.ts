@@ -125,12 +125,19 @@ async function logSpam(db: D1Database, groupId: number, userId: number, reason: 
 }
 
 
-async function upsertGroupMember(db: D1Database, groupId: number, userId: number, role: string = "member") {
+async function upsertGroupMember(db: D1Database, groupId: number, userId: number, role: string = "member", scheduleBioCheck = false) {
+  const now = Date.now();
+  const nextCheck = scheduleBioCheck && role === "member" ? now + 10 * 60 * 1000 : 0;
+  const stage = scheduleBioCheck && role === "member" ? 1 : 0;
   await db.prepare(`
-    INSERT INTO group_members (group_id, telegram_id, role, updated_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(group_id, telegram_id) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at
-  `).bind(groupId, userId, role, Date.now()).run().catch(() => {});
+    INSERT INTO group_members (group_id, telegram_id, role, updated_at, bio_recheck_stage, next_bio_check_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(group_id, telegram_id) DO UPDATE SET
+      role = excluded.role,
+      updated_at = excluded.updated_at,
+      bio_recheck_stage = CASE WHEN excluded.next_bio_check_at > 0 THEN excluded.bio_recheck_stage ELSE group_members.bio_recheck_stage END,
+      next_bio_check_at = CASE WHEN excluded.next_bio_check_at > 0 THEN excluded.next_bio_check_at ELSE group_members.next_bio_check_at END
+  `).bind(groupId, userId, role, now, stage, nextCheck).run().catch(() => {});
 }
 
 async function removeGroupMember(db: D1Database, groupId: number, userId: number) {
@@ -1620,7 +1627,7 @@ app.post('/webhook', async (c) => {
     if (!u.is_bot) {
       if (["creator", "administrator", "member", "restricted"].includes(status)) {
         const role = ["creator", "administrator"].includes(status) ? "admin" : "member";
-        await upsertGroupMember(c.env.DB, chatId, u.id, role);
+        await upsertGroupMember(c.env.DB, chatId, u.id, role, role === "member");
       } else if (["left", "kicked"].includes(status)) {
         await removeGroupMember(c.env.DB, chatId, u.id);
       }
@@ -1756,7 +1763,7 @@ app.post('/webhook', async (c) => {
 
     for (const vm of validMembers) {
       if (vm?.id && !vm.is_bot) {
-        await upsertGroupMember(c.env.DB, chatId, vm.id, "member");
+        await upsertGroupMember(c.env.DB, chatId, vm.id, "member", true);
       }
     }
 
@@ -1827,6 +1834,38 @@ export default {
          SET last_sent_at = ?, last_message_id = ?
          WHERE id = ?`
       ).bind(now, nextMsgId, b.id).run();
+    }
+
+    // 延迟二次复查新人 Bio（专治进群后偷偷改 Bio 挂链接的潜水号：进群 10 分钟 + 1 小时各查一次）
+    const dueBioChecks = await env.DB.prepare(`
+      SELECT gm.group_id, gm.telegram_id, gm.bio_recheck_stage, g.banned_keywords, g.anti_spam_enabled
+      FROM group_members gm
+      JOIN groups g ON gm.group_id = g.group_id
+      WHERE gm.next_bio_check_at > 0
+        AND gm.next_bio_check_at <= ?
+        AND gm.role = 'member'
+        AND g.anti_spam_enabled = 1
+      LIMIT 15
+    `).bind(now).all<any>();
+
+    for (const row of dueBioChecks.results || []) {
+      const bannedList = getBannedList(row);
+      const hit = await checkUserBio(env.TELEGRAM_BOT_TOKEN, row.telegram_id, bannedList, false);
+      if (hit) {
+        await punishUser(env.TELEGRAM_BOT_TOKEN, row.group_id, row.telegram_id, "hard");
+        await logSpam(env.DB, row.group_id, row.telegram_id, "delayed_" + hit);
+        await removeGroupMember(env.DB, row.group_id, row.telegram_id);
+      } else if (row.bio_recheck_stage === 1) {
+        // 第 1 次（10分钟）通过，安排 50 分钟后（即进群满 1 小时）做第 2 次复查
+        await env.DB.prepare(
+          "UPDATE group_members SET bio_recheck_stage = 2, next_bio_check_at = ? WHERE group_id = ? AND telegram_id = ?"
+        ).bind(now + 50 * 60 * 1000, row.group_id, row.telegram_id).run().catch(() => {});
+      } else {
+        // 两次复查均安全，关闭后续检查
+        await env.DB.prepare(
+          "UPDATE group_members SET bio_recheck_stage = 3, next_bio_check_at = 0 WHERE group_id = ? AND telegram_id = ?"
+        ).bind(row.group_id, row.telegram_id).run().catch(() => {});
+      }
     }
   },
 };
