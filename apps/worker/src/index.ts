@@ -56,7 +56,20 @@ const BIO_CACHE_TTL_MS = 10 * 60 * 1000;
 function hasIllegalNameSymbol(u: any): boolean {
   const fullName = `${u?.first_name || ""} ${u?.last_name || ""}`.trim();
   if (!fullName) return true;
-  return !ALLOWED_NAME_REGEX.test(fullName);
+  if (!ALLOWED_NAME_REGEX.test(fullName)) return true;
+
+  // 长度检测：防纯文字长广告名
+  const noSpace = fullName.replace(/\s+/g, "");
+  const hanMatches = noSpace.match(/[\u4e00-\u9fa5]/g) || [];
+  if (hanMatches.length > 0) {
+    // 含中文：最多 6 个汉字，且去空格总长不超过 12
+    if (hanMatches.length > 6 || noSpace.length > 12) return true;
+  } else {
+    // 纯英文/数字：去空格总长不超过 20
+    if (noSpace.length > 20) return true;
+  }
+
+  return false;
 }
 
 async function checkUserBio(
