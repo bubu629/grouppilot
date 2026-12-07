@@ -1724,6 +1724,28 @@ app.post('/webhook', async (c) => {
         await upsertGroupMember(c.env.DB, chatId, u.id, role, role === "member");
         const oldStatus = update.chat_member.old_chat_member?.status;
         if (role === "member" && ["left", "kicked"].includes(oldStatus)) {
+          const grpCfg = await c.env.DB.prepare(
+            "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+          ).bind(chatId).first<any>();
+          if (grpCfg?.anti_spam_enabled) {
+            const bannedList = getBannedList(grpCfg);
+            const nameStr = `${u.first_name || ""} ${u.last_name || ""} ${u.username || ""}`.trim();
+            if (isSpamHit(nameStr, bannedList)) {
+              await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, u.id, "hard");
+              await logSpam(c.env.DB, chatId, u.id, "join_keyword");
+              return c.json({ ok: true });
+            }
+            if (hasIllegalNameSymbol(u)) {
+              await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, u.id, "symbol");
+              await logSpam(c.env.DB, chatId, u.id, "join_name_rule");
+              return c.json({ ok: true });
+            }
+            if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, u.id, bannedList, false)) {
+              await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, u.id, "hard");
+              await logSpam(c.env.DB, chatId, u.id, "join_bio");
+              return c.json({ ok: true });
+            }
+          }
           await startJoinVerification(c.env.DB, c.env.TELEGRAM_BOT_TOKEN, chatId, u);
         }
       } else if (["left", "kicked"].includes(status)) {
@@ -1862,6 +1884,28 @@ app.post('/webhook', async (c) => {
     for (const vm of validMembers) {
       if (vm?.id && !vm.is_bot) {
         await upsertGroupMember(c.env.DB, chatId, vm.id, "member", true);
+        const grpCfgNm = await c.env.DB.prepare(
+          "SELECT anti_spam_enabled, banned_keywords FROM groups WHERE group_id = ?"
+        ).bind(chatId).first<any>();
+        if (grpCfgNm?.anti_spam_enabled) {
+          const bannedListNm = getBannedList(grpCfgNm);
+          const nameStrNm = `${vm.first_name || ""} ${vm.last_name || ""} ${vm.username || ""}`.trim();
+          if (isSpamHit(nameStrNm, bannedListNm)) {
+            await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, vm.id, "hard");
+            await logSpam(c.env.DB, chatId, vm.id, "join_keyword");
+            continue;
+          }
+          if (hasIllegalNameSymbol(vm)) {
+            await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, vm.id, "symbol");
+            await logSpam(c.env.DB, chatId, vm.id, "join_name_rule");
+            continue;
+          }
+          if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, vm.id, bannedListNm, false)) {
+            await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, vm.id, "hard");
+            await logSpam(c.env.DB, chatId, vm.id, "join_bio");
+            continue;
+          }
+        }
         await startJoinVerification(c.env.DB, c.env.TELEGRAM_BOT_TOKEN, chatId, vm);
       }
     }
