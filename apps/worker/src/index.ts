@@ -140,6 +140,46 @@ async function upsertGroupMember(db: D1Database, groupId: number, userId: number
   `).bind(groupId, userId, role, now, stage, nextCheck).run().catch(() => {});
 }
 
+
+async function startJoinVerification(db: D1Database, botToken: string, chatId: number, user: any) {
+  if (!user?.id || user.is_bot) return;
+  const grp = await db.prepare("SELECT anti_spam_enabled FROM groups WHERE group_id = ?").bind(chatId).first<any>();
+  if (!grp?.anti_spam_enabled) return;
+
+  const expiresAt = Date.now() + 2 * 60 * 1000;
+  const ins = await db.prepare(
+    "INSERT OR IGNORE INTO pending_verifications (group_id, telegram_id, message_id, expires_at) VALUES (?, ?, 0, ?)"
+  ).bind(chatId, user.id, expiresAt).run().catch(() => null);
+
+  if (!ins?.meta?.changes) return;
+
+  // 先静音，禁止发消息
+  await tgApi(botToken, "restrictChatMember", {
+    chat_id: chatId,
+    user_id: user.id,
+    permissions: { can_send_messages: false },
+  }).catch(() => {});
+
+  const safeName = String(user.first_name || "新成员").replace(/[<>&]/g, "");
+  const msgRes: any = await tgApi(botToken, "sendMessage", {
+    chat_id: chatId,
+    text: `👋 欢迎 <a href="tg://user?id=${user.id}">${safeName}</a> 加入！\n请在 <b>2 分钟内</b> 点击下方按钮完成真人验证，超时将自动移出群聊。`,
+    parse_mode: "HTML",
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "✅ 点击验证我是真人", callback_data: `verify:${chatId}:${user.id}` }
+      ]]
+    }
+  }).catch(() => null);
+
+  const msgId = msgRes?.result?.message_id || 0;
+  if (msgId) {
+    await db.prepare(
+      "UPDATE pending_verifications SET message_id = ? WHERE group_id = ? AND telegram_id = ?"
+    ).bind(msgId, chatId, user.id).run().catch(() => {});
+  }
+}
+
 async function removeGroupMember(db: D1Database, groupId: number, userId: number) {
   await db.prepare("DELETE FROM group_members WHERE group_id = ? AND telegram_id = ?")
     .bind(groupId, userId).run().catch(() => {});
@@ -1520,6 +1560,60 @@ app.post('/webhook', async (c) => {
     return c.text('Forbidden', 403);
   }
   const update = await c.req.json();
+
+  // 处理入群人机验证按钮点击
+  if (update.callback_query?.data?.startsWith("verify:")) {
+    const cq = update.callback_query;
+    const parts = cq.data.split(":");
+    const targetChatId = Number(parts[1]);
+    const targetUserId = Number(parts[2]);
+
+    if (cq.from?.id !== targetUserId) {
+      await tgApi(c.env.TELEGRAM_BOT_TOKEN, "answerCallbackQuery", {
+        callback_query_id: cq.id,
+        text: "⚠️ 这不是你的验证按钮",
+        show_alert: true,
+      }).catch(() => {});
+      return c.json({ ok: true });
+    }
+
+    // 恢复正常发言权限
+    await tgApi(c.env.TELEGRAM_BOT_TOKEN, "restrictChatMember", {
+      chat_id: targetChatId,
+      user_id: targetUserId,
+      permissions: {
+        can_send_messages: true,
+        can_send_audios: true,
+        can_send_documents: true,
+        can_send_photos: true,
+        can_send_videos: true,
+        can_send_video_notes: true,
+        can_send_voice_notes: true,
+        can_send_polls: true,
+        can_send_other_messages: true,
+        can_add_web_page_previews: true,
+      },
+    }).catch(() => {});
+
+    // 删掉验证消息，保持零刷屏
+    if (cq.message?.message_id) {
+      await tgApi(c.env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
+        chat_id: targetChatId,
+        message_id: cq.message.message_id,
+      }).catch(() => {});
+    }
+
+    await c.env.DB.prepare(
+      "DELETE FROM pending_verifications WHERE group_id = ? AND telegram_id = ?"
+    ).bind(targetChatId, targetUserId).run().catch(() => {});
+
+    await tgApi(c.env.TELEGRAM_BOT_TOKEN, "answerCallbackQuery", {
+      callback_query_id: cq.id,
+      text: "✅ 验证通过，欢迎入群！",
+    }).catch(() => {});
+
+    return c.json({ ok: true });
+  }
   const now = Date.now();
 
   if (update.my_chat_member) {
@@ -1628,6 +1722,10 @@ app.post('/webhook', async (c) => {
       if (["creator", "administrator", "member", "restricted"].includes(status)) {
         const role = ["creator", "administrator"].includes(status) ? "admin" : "member";
         await upsertGroupMember(c.env.DB, chatId, u.id, role, role === "member");
+        const oldStatus = update.chat_member.old_chat_member?.status;
+        if (role === "member" && ["left", "kicked"].includes(oldStatus)) {
+          await startJoinVerification(c.env.DB, c.env.TELEGRAM_BOT_TOKEN, chatId, u);
+        }
       } else if (["left", "kicked"].includes(status)) {
         await removeGroupMember(c.env.DB, chatId, u.id);
       }
@@ -1764,6 +1862,7 @@ app.post('/webhook', async (c) => {
     for (const vm of validMembers) {
       if (vm?.id && !vm.is_bot) {
         await upsertGroupMember(c.env.DB, chatId, vm.id, "member", true);
+        await startJoinVerification(c.env.DB, c.env.TELEGRAM_BOT_TOKEN, chatId, vm);
       }
     }
 
@@ -1834,6 +1933,26 @@ export default {
          SET last_sent_at = ?, last_message_id = ?
          WHERE id = ?`
       ).bind(now, nextMsgId, b.id).run();
+    }
+
+    // 清理超时未点击验证的新人（软踢出 + 删除验证消息）
+    const expiredVerifies = await env.DB.prepare(
+      "SELECT group_id, telegram_id, message_id FROM pending_verifications WHERE expires_at <= ? LIMIT 20"
+    ).bind(now).all<any>();
+
+    for (const pv of expiredVerifies.results || []) {
+      await punishUser(env.TELEGRAM_BOT_TOKEN, pv.group_id, pv.telegram_id, "symbol");
+      if (pv.message_id) {
+        await tgApi(env.TELEGRAM_BOT_TOKEN, "deleteMessage", {
+          chat_id: pv.group_id,
+          message_id: pv.message_id,
+        }).catch(() => {});
+      }
+      await logSpam(env.DB, pv.group_id, pv.telegram_id, "verify_timeout");
+      await removeGroupMember(env.DB, pv.group_id, pv.telegram_id);
+      await env.DB.prepare(
+        "DELETE FROM pending_verifications WHERE group_id = ? AND telegram_id = ?"
+      ).bind(pv.group_id, pv.telegram_id).run().catch(() => {});
     }
 
     // 延迟二次复查新人 Bio（专治进群后偷偷改 Bio 挂链接的潜水号：进群 10 分钟 + 1 小时各查一次）
