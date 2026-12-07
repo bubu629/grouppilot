@@ -70,52 +70,6 @@ function hasIllegalNameSymbol(u: any): boolean {
   return false;
 }
 
-function getBannedList(grp: any): string[] {
-  if (!grp?.anti_spam_enabled) return [];
-  return String(grp.banned_keywords ?? "")
-    .split(/[,，、\n\r]+/)
-    .map((s: string) => normalizeSpamText(s))
-    .filter(Boolean);
-}
-
-function isSpamHit(rawText: string, bannedList: string[]): boolean {
-  if (!bannedList.length) return false;
-  const cleaned = normalizeSpamText(rawText);
-  return cleaned.length > 0 && bannedList.some((kw: string) => cleaned.includes(kw));
-}
-
-// 允许中文、英文、数字、空格及常见连接符 (. - _)；括号、Emoji、花体字一律拦截
-const ALLOWED_NAME_REGEX = /^[\u4e00-\u9fa5a-zA-Z0-9\s.\-_]+$/;
-
-// 匹配 Bio 中的网址、t.me、@用户名、常见域名
-const BIO_LINK_REGEX =
-  /(https?:\/\/|t\.me\/|telegram\.me\/|@[a-zA-Z0-9_]{4,}|\b[a-zA-Z0-9-]+\.(com|cn|net|org|xyz|top|vip|cc|me|tv|io|app)\b)/i;
-
-// 放行自家域名，防误伤
-const BIO_WHITELIST_DOMAINS = ["haovpn.xyz"];
-
-const bioCheckCache = new Map<number, number>();
-const BIO_CACHE_TTL_MS = 10 * 60 * 1000;
-
-function hasIllegalNameSymbol(u: any): boolean {
-  const fullName = `${u?.first_name || ""} ${u?.last_name || ""}`.trim();
-  if (!fullName) return true;
-  if (!ALLOWED_NAME_REGEX.test(fullName)) return true;
-
-  // 长度检测：防纯文字长广告名
-  const noSpace = fullName.replace(/\s+/g, "");
-  const hanMatches = noSpace.match(/[\u4e00-\u9fa5]/g) || [];
-  if (hanMatches.length > 0) {
-    // 含中文：最多 6 个汉字，且去空格总长不超过 12
-    if (hanMatches.length > 6 || noSpace.length > 12) return true;
-  } else {
-    // 纯英文/数字：去空格总长不超过 20
-    if (noSpace.length > 20) return true;
-  }
-
-  return false;
-}
-
 async function checkUserBio(
   botToken: string,
   userId: number,
