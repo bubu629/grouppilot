@@ -1743,6 +1743,11 @@ app.post('/webhook', async (c) => {
               await logSpam(c.env.DB, chatId, u.id, "join_bio");
               return c.json({ ok: true });
             }
+            if (u.is_premium) {
+              await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, u.id, "symbol");
+              await logSpam(c.env.DB, chatId, u.id, "join_premium_blocked");
+              return c.json({ ok: true });
+            }
           }
           await startJoinVerification(c.env.DB, c.env.TELEGRAM_BOT_TOKEN, chatId, u);
         }
@@ -1901,6 +1906,11 @@ app.post('/webhook', async (c) => {
           if (await checkUserBio(c.env.TELEGRAM_BOT_TOKEN, vm.id, bannedListNm, false)) {
             await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, vm.id, "hard");
             await logSpam(c.env.DB, chatId, vm.id, "join_bio");
+            continue;
+          }
+          if (vm.is_premium) {
+            await punishUser(c.env.TELEGRAM_BOT_TOKEN, chatId, vm.id, "symbol");
+            await logSpam(c.env.DB, chatId, vm.id, "join_premium_blocked");
             continue;
           }
         }
